@@ -1,0 +1,29 @@
+# 环境变量（包含 API Key）
+.env
+
+# 输出文件
+*.md
+!README.md
+!SKILL.md
+!改进总结.md
+!路径修复说明.md
+output/
+
+# Node.js
+node_modules/
+package-lock.json
+
+# 临时文件
+tmp/
+temp/
+*.tmp
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# 日志文件
+*.log
+
+# Git
+.git/
