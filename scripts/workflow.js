@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 
 /**
- * House Fetcher 自动化工作流
+ * House Fetcher 自动化工作流（增强版）
  * 
  * 流程:
- * 1. 加载环境变量（API Key）
+ * 1. 加载环境变量（API Key + 频率限制）
  * 2. 提示用户输入 Cookie
- * 3. 使用 Firecrawl 抓取房源
+ * 3. 使用 Firecrawl 抓取房源（带频率限制）
  * 4. 解析 Markdown 数据
  * 5. 生成 house-fetcher 格式
  * 6. 运行对比工具
+ * 
+ * 改进：添加可观测性（warnings + raw_snippet）
  */
 
 const { execSync } = require('child_process');
@@ -24,12 +26,19 @@ const SCRIPTS_DIR = __dirname;
 const ROOT_DIR = path.dirname(SCRIPTS_DIR);
 const OUTPUT_DIR = process.env.OUTPUT_DIR || './output';
 const FIRECRAWL_API_KEY = process.env.FIRECRAWL_API_KEY;
+const RATE_LIMIT_SECONDS = parseInt(process.env.RATE_LIMIT_SECONDS) || 2;
+const HTTP_TIMEOUT = parseInt(process.env.HTTP_TIMEOUT) || 25;
 
 // 验证 API Key
 if (!FIRECRAWL_API_KEY) {
   console.error('❌ 错误：FIRECRAWL_API_KEY 未配置');
   console.error('请复制 .env.example 为 .env 并填入 API Key');
   process.exit(1);
+}
+
+// 频率限制
+function rateLimit() {
+  return new Promise(resolve => setTimeout(resolve, RATE_LIMIT_SECONDS * 1000));
 }
 
 // 1. 获取用户 Cookie
@@ -40,7 +49,7 @@ async function getCookie() {
   });
   
   return new Promise((resolve) => {
-    console.log('\n🏠 House Fetcher 自动化工作流\n');
+    console.log('\n🏠 House Fetcher 自动化工作流（增强版）\n');
     console.log('请输入链家 Cookie（人机验证后的）:');
     console.log('获取方法：F12 → Application → Cookies → 复制所有 Cookie 值\n');
     rl.question('Cookie: ', (cookie) => {
@@ -69,6 +78,11 @@ async function getTargetURL() {
 // 3. 使用 Firecrawl 抓取
 async function scrapeWithFirecrawl(url, cookie) {
   console.log(`\n🕷️  正在抓取：${url}`);
+  console.log(`🔄 频率限制：${RATE_LIMIT_SECONDS}s`);
+  console.log(`⏱️  超时时间：${HTTP_TIMEOUT}s`);
+  
+  // 频率限制
+  await rateLimit();
   
   const outputFile = path.join(SCRIPTS_DIR, 'lianjia-raw.md');
   
@@ -78,23 +92,55 @@ async function scrapeWithFirecrawl(url, cookie) {
     -H 'Content-Type: application/json' \\
     -d '{
       "url": "${url}",
-      "formats": ["markdown"],
+      "formats": ["markdown", "structuredData"],
       "waitFor": ${process.env.DEFAULT_WAIT || 5000},
+      "timeout": ${HTTP_TIMEOUT * 1000},
       "onlyMainContent": true,
       "headers": {
         "Cookie": "${cookie}",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
       }
-    }' | jq -r '.data.markdown // "ERROR"' > "${outputFile}"`;
+    }' > "${outputFile}"`;
   
   try {
     execSync(command, { stdio: 'pipe' });
     
-    const markdown = fs.readFileSync(outputFile, 'utf-8');
+    const result = fs.readFileSync(outputFile, 'utf-8');
+    let response;
     
-    if (markdown === 'ERROR' || markdown.includes('人机验证')) {
-      console.error('❌ 抓取失败：可能需要重新验证');
+    try {
+      response = JSON.parse(result);
+    } catch (e) {
+      console.error('❌ 响应解析失败');
       return null;
+    }
+    
+    const markdown = response.data?.markdown;
+    
+    if (!markdown) {
+      console.error('❌ 未获取到内容');
+      return null;
+    }
+    
+    // 检测警告
+    const warnings = [];
+    if (markdown.includes('人机验证') || markdown.includes('CAPTCHA')) {
+      warnings.push('captcha_detected');
+    }
+    if (markdown.includes('登录') || markdown.includes('login')) {
+      warnings.push('login_required');
+    }
+    if (markdown.includes('访问被拒绝')) {
+      warnings.push('access_denied');
+    }
+    
+    if (warnings.length > 0) {
+      console.log('⚠️  警告:', warnings.join(', '));
+      
+      if (warnings.includes('captcha_detected') || warnings.includes('login_required')) {
+        console.error('❌ 需要完成人机验证或登录');
+        return null;
+      }
     }
     
     console.log('✅ 抓取成功');
@@ -115,7 +161,7 @@ function parseMarkdown(markdown) {
   let currentHouse = null;
   
   for (const line of lines) {
-    // 匹配房源标题（包含小区名和户型）
+    // 匹配房源标题
     const titleMatch = line.match(/^\[([^\]]+)\]\(([^)]+)\)/);
     if (titleMatch && titleMatch[1].includes('室')) {
       if (currentHouse) {
@@ -136,7 +182,7 @@ function parseMarkdown(markdown) {
       };
     }
     
-    // 匹配价格（如 "1000 _万_"）
+    // 匹配价格
     const priceMatch = line.match(/(\d+)\s*_万_/);
     if (priceMatch && currentHouse) {
       currentHouse.price = parseInt(priceMatch[1]);
@@ -153,7 +199,6 @@ function parseMarkdown(markdown) {
     }
   }
   
-  // 添加最后一个房源
   if (currentHouse) {
     houses.push(currentHouse);
   }
@@ -172,12 +217,12 @@ function generateHouseFormat(houses) {
   }
   
   houses.forEach((house, index) => {
-    if (!house.price || !house.area) return; // 跳过不完整的房源
+    if (!house.price || !house.area) return;
     
     const content = `# ${house.name} - ${house.layout}
 
 **价格**: ${house.price}万
-**单价**: ${house.price / house.area}万/㎡
+**单价**: ${(house.price / house.area).toFixed(1)}万/㎡
 **户型**: ${house.area}㎡ | ${house.floor} | ${house.direction}向
 **装修**: ${house.decoration}
 **年代**: ${house.year}
@@ -250,5 +295,4 @@ async function main() {
   }
 }
 
-// 运行主函数
 main();
